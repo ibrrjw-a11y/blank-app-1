@@ -19,8 +19,6 @@ uploaded_file = st.file_uploader("엑셀 파일(.xlsx)을 업로드 해주세요
 def load_excel_data(file):
     """
     엑셀 파일을 읽어서 모든 시트의 데이터를 병합하는 함수
-    - 상단의 안내 문구(Garbage data)를 자동으로 건너뜁니다.
-    - '송장번호', '상품명' 같은 핵심 키워드가 있는 줄을 헤더로 인식합니다.
     """
     xls = pd.read_excel(file, sheet_name=None, header=None) # 헤더 없이 일단 다 읽음
     all_data = []
@@ -59,7 +57,17 @@ def load_excel_data(file):
             all_data.append(df_clean)
             
     if all_data:
-        return pd.concat(all_data, ignore_index=True)
+        final_df = pd.concat(all_data, ignore_index=True)
+        
+        # [중요] 에러 방지 코드 추가
+        # 1. 컬럼명에 NaN이 있으면 문자로 변환
+        final_df.columns = final_df.columns.astype(str)
+        
+        # 2. 데이터 값에 NaN(빈칸)이 있으면 빈 문자열("")로 치환
+        # Streamlit이 NaN을 JSON으로 변환할 때 에러가 나는 것을 방지합니다.
+        final_df = final_df.fillna("")
+        
+        return final_df
     else:
         return pd.DataFrame()
 
@@ -78,11 +86,15 @@ if uploaded_file:
             
             # 날짜 변환 (가능한 경우)
             if '일자' in df.columns:
-                df['일자'] = pd.to_datetime(df['일자'], errors='coerce').dt.date
+                # 날짜 처리 시 에러 방지 (문자열로 변환 후 앞 10자리만 사용 등)
+                df['일자'] = df['일자'].astype(str).str[:10]
 
             # 필터 1: 부서
             if '부서' in df.columns:
-                dept_list = ['전체'] + sorted(list(df['부서'].dropna().unique()))
+                # 빈 값 제외하고 유니크 값 추출
+                dept_options = [x for x in df['부서'].unique() if x != ""]
+                dept_list = ['전체'] + sorted(dept_options)
+                
                 selected_dept = st.sidebar.selectbox("부서 선택", dept_list)
                 if selected_dept != '전체':
                     df = df[df['부서'] == selected_dept]
@@ -110,8 +122,9 @@ if uploaded_file:
             total_qty = 0
             if '수량' in df.columns:
                 # 수량이 숫자가 아닌 경우(문자 섞임) 처리
-                df['수량'] = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
-                total_qty = df['수량'].sum()
+                # to_numeric으로 변환하되, 에러(문자)는 NaN으로 만들고 -> 다시 0으로 채움
+                qty_series = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
+                total_qty = qty_series.sum()
             col2.metric("총 출고 수량", f"{total_qty:,.0f}개")
             
             unique_products = df['상품명'].nunique() if '상품명' in df.columns else 0
@@ -125,8 +138,13 @@ if uploaded_file:
             with tab1:
                 if '상품명' in df.columns and '수량' in df.columns:
                     st.subheader("상품별 출고 합계 TOP 20")
+                    
+                    # 수량 컬럼 숫자화 (집계를 위해 일시적 변환)
+                    df['수량_숫자'] = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
+                    
                     # 피벗 테이블 생성
-                    pivot = df.groupby('상품명')['수량'].sum().reset_index()
+                    pivot = df.groupby('상품명')['수량_숫자'].sum().reset_index()
+                    pivot = pivot.rename(columns={'수량_숫자': '수량'}) # 이름 원복
                     pivot = pivot.sort_values(by='수량', ascending=False).head(20)
                     
                     st.bar_chart(pivot.set_index('상품명'))
