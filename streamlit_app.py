@@ -12,45 +12,61 @@ st.markdown("""
 자동으로 하나로 합쳐서 통계와 조회를 할 수 있게 도와줍니다.
 """)
 
-# 1. 파일 업로드 기능
-uploaded_file = st.file_uploader("엑셀 파일(.xlsx)을 업로드 해주세요.", type=['xlsx'])
+def make_unique_columns(columns):
+    """
+    컬럼명 리스트를 받아서 중복된 이름이 있으면 _1, _2 등을 붙여 고유하게 만듭니다.
+    예: ['이름', 'nan', '이름', 'nan'] -> ['이름', 'Unknown_0', '이름_1', 'Unknown_1']
+    """
+    seen = {}
+    new_columns = []
+    for col in columns:
+        # 빈 값(NaN)이나 'nan' 문자열은 'Unknown'으로 통일
+        col_str = str(col).strip()
+        if col_str.lower() == 'nan' or col_str == '':
+            col_str = "Unknown"
+            
+        if col_str in seen:
+            seen[col_str] += 1
+            new_columns.append(f"{col_str}_{seen[col_str]}")
+        else:
+            seen[col_str] = 0
+            new_columns.append(col_str)
+    return new_columns
 
 @st.cache_data
 def load_excel_data(file):
-    """
-    엑셀 파일을 읽어서 모든 시트의 데이터를 병합하는 함수
-    """
-    xls = pd.read_excel(file, sheet_name=None, header=None) # 헤더 없이 일단 다 읽음
+    xls = pd.read_excel(file, sheet_name=None, header=None)
     all_data = []
     
-    # 필수 컬럼 키워드 (이 단어들이 포함된 행을 헤더로 간주)
     required_keywords = ['송장번호', '상품명', '수량', '부서']
     
     for sheet_name, df in xls.items():
-        # 데이터가 너무 적거나(빈 시트), '상품코드' 같은 참조 시트는 건너뜀
         if len(df) < 5 or '상품코드' in sheet_name:
             continue
             
         header_row_index = -1
         
-        # 상위 30행을 스캔하여 헤더 위치 찾기
+        # 헤더 위치 찾기
         for i in range(min(30, len(df))):
             row_values = df.iloc[i].astype(str).values
-            # 핵심 키워드가 2개 이상 포함된 행을 찾으면 그곳이 헤더
             match_count = sum(1 for keyword in required_keywords if any(keyword in val for val in row_values))
             if match_count >= 2:
                 header_row_index = i
                 break
         
         if header_row_index != -1:
-            # 헤더를 적용하여 다시 데이터프레임 생성
+            # 데이터 추출
             df_clean = df.iloc[header_row_index+1:].copy()
-            df_clean.columns = df.iloc[header_row_index]
             
-            # 시트 이름(창고/탭 구분) 추가
+            # [핵심 수정] 헤더 중복 방지 처리
+            raw_header = df.iloc[header_row_index].tolist()
+            unique_header = make_unique_columns(raw_header)
+            df_clean.columns = unique_header
+            
+            # 시트 이름 추가
             df_clean['출고처(탭)'] = sheet_name
             
-            # 필요한 경우 데이터 클렌징 (상품명이 비어있는 행 제거 등)
+            # 상품명이 있는 데이터만 필터링 (빈 행 제거)
             if '상품명' in df_clean.columns:
                 df_clean = df_clean[df_clean['상품명'].notna()]
                 
@@ -58,18 +74,14 @@ def load_excel_data(file):
             
     if all_data:
         final_df = pd.concat(all_data, ignore_index=True)
-        
-        # [중요] 에러 방지 코드 추가
-        # 1. 컬럼명에 NaN이 있으면 문자로 변환
-        final_df.columns = final_df.columns.astype(str)
-        
-        # 2. 데이터 값에 NaN(빈칸)이 있으면 빈 문자열("")로 치환
-        # Streamlit이 NaN을 JSON으로 변환할 때 에러가 나는 것을 방지합니다.
+        # NaN 값 처리 (에러 방지)
         final_df = final_df.fillna("")
-        
         return final_df
     else:
         return pd.DataFrame()
+
+# 메인 로직 시작
+uploaded_file = st.file_uploader("엑셀 파일(.xlsx)을 업로드 해주세요.", type=['xlsx'])
 
 if uploaded_file:
     try:
@@ -80,21 +92,18 @@ if uploaded_file:
             st.success(f"✅ 총 {len(df):,}건의 데이터를 성공적으로 불러왔습니다.")
             
             # ---------------------------------------------------------
-            # 2. 사이드바 필터링 (동적 필터)
+            # 2. 사이드바 필터링
             # ---------------------------------------------------------
             st.sidebar.header("🔍 상세 검색 조건")
             
-            # 날짜 변환 (가능한 경우)
+            # 날짜 변환
             if '일자' in df.columns:
-                # 날짜 처리 시 에러 방지 (문자열로 변환 후 앞 10자리만 사용 등)
                 df['일자'] = df['일자'].astype(str).str[:10]
 
             # 필터 1: 부서
             if '부서' in df.columns:
-                # 빈 값 제외하고 유니크 값 추출
                 dept_options = [x for x in df['부서'].unique() if x != ""]
-                dept_list = ['전체'] + sorted(dept_options)
-                
+                dept_list = ['전체'] + sorted(list(set(dept_options))) # 중복 제거 후 정렬
                 selected_dept = st.sidebar.selectbox("부서 선택", dept_list)
                 if selected_dept != '전체':
                     df = df[df['부서'] == selected_dept]
@@ -104,15 +113,9 @@ if uploaded_file:
                 manager_input = st.sidebar.text_input("담당자 이름 검색 (엔터)")
                 if manager_input:
                     df = df[df['담당'].astype(str).str.contains(manager_input)]
-
-            # 필터 3: 상품명
-            if '상품명' in df.columns:
-                product_input = st.sidebar.text_input("상품명 검색 (엔터)")
-                if product_input:
-                    df = df[df['상품명'].astype(str).str.contains(product_input)]
-
+            
             # ---------------------------------------------------------
-            # 3. 메인 대시보드 (통계 및 데이터)
+            # 3. 메인 대시보드
             # ---------------------------------------------------------
             
             # 상단 요약 카드
@@ -121,8 +124,6 @@ if uploaded_file:
             
             total_qty = 0
             if '수량' in df.columns:
-                # 수량이 숫자가 아닌 경우(문자 섞임) 처리
-                # to_numeric으로 변환하되, 에러(문자)는 NaN으로 만들고 -> 다시 0으로 채움
                 qty_series = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
                 total_qty = qty_series.sum()
             col2.metric("총 출고 수량", f"{total_qty:,.0f}개")
@@ -139,12 +140,11 @@ if uploaded_file:
                 if '상품명' in df.columns and '수량' in df.columns:
                     st.subheader("상품별 출고 합계 TOP 20")
                     
-                    # 수량 컬럼 숫자화 (집계를 위해 일시적 변환)
-                    df['수량_숫자'] = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
+                    # 수량 집계를 위한 임시 컬럼 생성
+                    df['집계용_수량'] = pd.to_numeric(df['수량'], errors='coerce').fillna(0)
                     
-                    # 피벗 테이블 생성
-                    pivot = df.groupby('상품명')['수량_숫자'].sum().reset_index()
-                    pivot = pivot.rename(columns={'수량_숫자': '수량'}) # 이름 원복
+                    pivot = df.groupby('상품명')['집계용_수량'].sum().reset_index()
+                    pivot = pivot.rename(columns={'집계용_수량': '수량'})
                     pivot = pivot.sort_values(by='수량', ascending=False).head(20)
                     
                     st.bar_chart(pivot.set_index('상품명'))
